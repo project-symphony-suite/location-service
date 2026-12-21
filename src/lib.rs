@@ -9,7 +9,7 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static LOCATIONS: OnceLock<RwLock<HashMap<String, Location>>> = OnceLock::new();
+static LOCATIONS: OnceLock<InMemoryLocationStore> = OnceLock::new();
 const MAX_BODY: usize = 8192;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -26,6 +26,44 @@ pub struct Response {
     pub content_type: &'static str,
     pub body: String,
     pub request_id: String,
+}
+
+trait LocationStore {
+    fn upsert(&self, location: Location) -> Result<(), ()>;
+    fn nearby(&self, lat: f64, lng: f64, radius_km: f64) -> Result<Vec<(f64, Location)>, ()>;
+}
+
+struct InMemoryLocationStore {
+    items: RwLock<HashMap<String, Location>>,
+}
+impl LocationStore for InMemoryLocationStore {
+    fn upsert(&self, location: Location) -> Result<(), ()> {
+        self.items
+            .write()
+            .map_err(|_| ())?
+            .insert(location.driver_id.clone(), location);
+        Ok(())
+    }
+    fn nearby(&self, lat: f64, lng: f64, radius_km: f64) -> Result<Vec<(f64, Location)>, ()> {
+        let mut items = self
+            .items
+            .read()
+            .map_err(|_| ())?
+            .values()
+            .filter_map(|item| {
+                let distance = distance_km(lat, lng, item.lat, item.lng);
+                (distance <= radius_km).then(|| (distance, item.clone()))
+            })
+            .collect::<Vec<_>>();
+        items.sort_by(|a, b| a.0.total_cmp(&b.0));
+        Ok(items)
+    }
+}
+
+fn location_store() -> &'static InMemoryLocationStore {
+    LOCATIONS.get_or_init(|| InMemoryLocationStore {
+        items: RwLock::new(HashMap::new()),
+    })
 }
 
 pub fn response_for(method: &str, path: &str) -> Response {
@@ -129,12 +167,13 @@ fn handle_update(body: &[u8]) -> Response {
     location.updated_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_millis());
-    let payload = serde_json::to_string(&location).unwrap_or_else(|_| "{}".to_owned());
-    LOCATIONS
-        .get_or_init(Default::default)
-        .write()
-        .unwrap()
-        .insert(location.driver_id.clone(), location);
+    let payload = match serde_json::to_string(&location) {
+        Ok(payload) => payload,
+        Err(_) => return json_response(500, r#"{"error":"serialization_failed"}"#.to_owned()),
+    };
+    if location_store().upsert(location).is_err() {
+        return json_response(503, r#"{"error":"location_store_unavailable"}"#.to_owned());
+    }
     json_response(
         200,
         format!("{{\"status\":\"updated\",\"location\":{payload}}}"),
@@ -168,21 +207,19 @@ fn handle_nearby(target: &str) -> Response {
             r#"{"error":"invalid_coordinates_or_radius"}"#.to_owned(),
         );
     }
-    let mut items: Vec<(f64, Location)> = LOCATIONS
-        .get_or_init(Default::default)
-        .read()
-        .unwrap()
-        .values()
-        .filter_map(|item| {
-            let distance = distance_km(lat, lng, item.lat, item.lng);
-            (distance <= radius).then(|| (distance, item.clone()))
-        })
-        .collect();
-    items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let items = match location_store().nearby(lat, lng, radius) {
+        Ok(items) => items,
+        Err(()) => {
+            return json_response(503, r#"{"error":"location_store_unavailable"}"#.to_owned());
+        }
+    };
     let results: Vec<serde_json::Value> = items
         .into_iter()
         .map(|(distance, location)| {
-            let mut value = serde_json::to_value(location).unwrap_or_default();
+            let mut value = match serde_json::to_value(location) {
+                Ok(value) => value,
+                Err(_) => return serde_json::Value::Null,
+            };
             if let Some(object) = value.as_object_mut() {
                 object.insert("distanceKm".to_owned(), serde_json::json!(distance));
             }
