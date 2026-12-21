@@ -1,6 +1,6 @@
 # Location Service
 
-Rust service scaffold for real-time location ingestion and proximity queries. This scaffold provides only process health, readiness and metrics. Location updates, Redis GEO state, WebSocket feeds and the Matching API are planned work.
+Rust service for real-time location ingestion and proximity queries. Phase 3 provides validated location updates and nearby-driver queries over in-memory state using a Haversine distance calculation. Redis GEO persistence is Phase 4; WebSocket streaming is Phase 8. Data is lost on restart.
 
 ## Requirements
 
@@ -30,6 +30,8 @@ HTTP_ADDR=127.0.0.1:8080 cargo run --locked
 - `GET /health`: process health
 - `GET /ready`: process readiness
 - `GET /metrics`: Prometheus text format
+- `POST /v1/location/update`: JSON `{ "driverId", "lat", "lng", "updatedAt" }`; coordinates are range checked and the server sets the update time.
+- `GET /v1/location/nearby?lat=...&lng=...&radiusKm=...`: returns in-memory locations within 0–100 km, ordered by distance.
 
 Responses include a generated `X-Request-ID`; the service writes structured JSON request logs.
 
