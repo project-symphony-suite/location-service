@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
-use location_service::handle_connection;
+use location_service::{handle_connection, response_for};
 
 #[test]
 fn health_endpoint_returns_status_and_request_id() {
@@ -64,4 +64,56 @@ fn location_update_can_be_found_nearby() {
     server.join().expect("join nearby");
     assert!(response.starts_with("HTTP/1.1 200 OK"));
     assert!(response.contains("driver-test"));
+}
+
+#[test]
+fn ready_checks_the_configured_redis_store() {
+    let response = response_for("GET", "/ready");
+    assert_eq!(response.status, 200);
+    assert!(response.body.contains("ready"));
+}
+
+#[test]
+fn expired_driver_presence_is_removed_from_geo_results() {
+    let driver_id = format!("driver-ttl-{}", std::process::id());
+    let body = format!(r#"{{"driverId":"{driver_id}","lat":37.7,"lng":-122.4,"updatedAt":0}}"#);
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind update address");
+    let address = listener.local_addr().expect("read update address");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept update");
+        handle_connection(stream).expect("handle update");
+    });
+    let mut client = TcpStream::connect(address).expect("connect update");
+    write!(
+        client,
+        "POST /v1/location/update HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    )
+    .expect("send update");
+    let mut update_response = String::new();
+    client
+        .read_to_string(&mut update_response)
+        .expect("read update response");
+    server.join().expect("join update server");
+    assert!(update_response.starts_with("HTTP/1.1 200 OK"));
+
+    thread::sleep(std::time::Duration::from_millis(2100));
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind nearby address");
+    let address = listener.local_addr().expect("read nearby address");
+    let server = thread::spawn(move || {
+        let (stream, _) = listener.accept().expect("accept nearby request");
+        handle_connection(stream).expect("handle nearby request");
+    });
+    let mut client = TcpStream::connect(address).expect("connect nearby request");
+    client
+        .write_all(b"GET /v1/location/nearby?lat=37.7&lng=-122.4&radiusKm=1 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .expect("send nearby request");
+    let mut nearby_response = String::new();
+    client
+        .read_to_string(&mut nearby_response)
+        .expect("read nearby response");
+    server.join().expect("join nearby server");
+    assert!(nearby_response.starts_with("HTTP/1.1 200 OK"));
+    assert!(!nearby_response.contains(&driver_id));
 }

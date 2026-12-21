@@ -1,5 +1,7 @@
+use redis::{Client as RedisClient, Commands};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::env;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::sync::{
@@ -9,8 +11,11 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
-static LOCATIONS: OnceLock<InMemoryLocationStore> = OnceLock::new();
+static LOCATIONS: OnceLock<Result<Box<dyn LocationStore + Send + Sync>, StoreError>> =
+    OnceLock::new();
 const MAX_BODY: usize = 8192;
+const GEO_KEY: &str = "ps:location:drivers:geo";
+const LAST_SEEN_KEY: &str = "ps:location:drivers:last-seen";
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -28,7 +33,7 @@ pub struct Response {
     pub request_id: String,
 }
 
-trait LocationStore {
+trait LocationStore: Send + Sync {
     fn upsert(&self, location: Location) -> Result<(), StoreError>;
     fn nearby(
         &self,
@@ -36,11 +41,13 @@ trait LocationStore {
         lng: f64,
         radius_km: f64,
     ) -> Result<Vec<(f64, Location)>, StoreError>;
+    fn ready(&self) -> Result<(), StoreError>;
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 enum StoreError {
     LockPoisoned,
+    Unavailable,
 }
 
 struct InMemoryLocationStore {
@@ -73,19 +80,169 @@ impl LocationStore for InMemoryLocationStore {
         items.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(items)
     }
+
+    fn ready(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
 }
 
-fn location_store() -> &'static InMemoryLocationStore {
-    LOCATIONS.get_or_init(|| InMemoryLocationStore {
-        items: RwLock::new(HashMap::new()),
-    })
+struct RedisLocationStore {
+    client: RedisClient,
+    ttl_seconds: u64,
+}
+
+impl RedisLocationStore {
+    fn new(url: &str, ttl_seconds: u64) -> Result<Self, StoreError> {
+        let client = RedisClient::open(url).map_err(|_| StoreError::Unavailable)?;
+        Ok(Self {
+            client,
+            ttl_seconds,
+        })
+    }
+
+    fn connection(&self) -> Result<redis::Connection, StoreError> {
+        self.client
+            .get_connection()
+            .map_err(|_| StoreError::Unavailable)
+    }
+
+    fn presence_key(driver_id: &str) -> String {
+        format!("ps:location:drivers:presence:{driver_id}")
+    }
+
+    fn remove_members(
+        connection: &mut redis::Connection,
+        driver_ids: &[String],
+    ) -> Result<(), StoreError> {
+        if driver_ids.is_empty() {
+            return Ok(());
+        }
+        redis::pipe()
+            .atomic()
+            .cmd("ZREM")
+            .arg(LAST_SEEN_KEY)
+            .arg(driver_ids)
+            .cmd("ZREM")
+            .arg(GEO_KEY)
+            .arg(driver_ids)
+            .query::<()>(connection)
+            .map_err(|_| StoreError::Unavailable)
+    }
+}
+
+impl LocationStore for RedisLocationStore {
+    fn upsert(&self, location: Location) -> Result<(), StoreError> {
+        let payload = serde_json::to_string(&location).map_err(|_| StoreError::Unavailable)?;
+        let mut connection = self.connection()?;
+        redis::pipe()
+            .atomic()
+            .cmd("GEOADD")
+            .arg(GEO_KEY)
+            .arg(location.lng)
+            .arg(location.lat)
+            .arg(&location.driver_id)
+            .cmd("SET")
+            .arg(Self::presence_key(&location.driver_id))
+            .arg(payload)
+            .arg("EX")
+            .arg(self.ttl_seconds)
+            .cmd("ZADD")
+            .arg(LAST_SEEN_KEY)
+            .arg(location.updated_at as f64)
+            .arg(&location.driver_id)
+            .query::<()>(&mut connection)
+            .map_err(|_| StoreError::Unavailable)
+    }
+
+    fn nearby(
+        &self,
+        lat: f64,
+        lng: f64,
+        radius_km: f64,
+    ) -> Result<Vec<(f64, Location)>, StoreError> {
+        let mut connection = self.connection()?;
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_millis());
+        let cutoff_ms = now_ms.saturating_sub(u128::from(self.ttl_seconds) * 1000);
+        let expired: Vec<String> = redis::cmd("ZRANGEBYSCORE")
+            .arg(LAST_SEEN_KEY)
+            .arg("-inf")
+            .arg(cutoff_ms as f64)
+            .query(&mut connection)
+            .map_err(|_| StoreError::Unavailable)?;
+        Self::remove_members(&mut connection, &expired)?;
+
+        let matches: Vec<(String, f64)> = redis::cmd("GEOSEARCH")
+            .arg(GEO_KEY)
+            .arg("FROMLONLAT")
+            .arg(lng)
+            .arg(lat)
+            .arg("BYRADIUS")
+            .arg(radius_km)
+            .arg("km")
+            .arg("WITHDIST")
+            .arg("ASC")
+            .query(&mut connection)
+            .map_err(|_| StoreError::Unavailable)?;
+
+        let mut locations = Vec::with_capacity(matches.len());
+        let mut missing = Vec::new();
+        for (driver_id, distance) in matches {
+            let payload: Option<String> = connection
+                .get(Self::presence_key(&driver_id))
+                .map_err(|_| StoreError::Unavailable)?;
+            if let Some(payload) = payload {
+                let location =
+                    serde_json::from_str(&payload).map_err(|_| StoreError::Unavailable)?;
+                locations.push((distance, location));
+            } else {
+                missing.push(driver_id);
+            }
+        }
+        Self::remove_members(&mut connection, &missing)?;
+        Ok(locations)
+    }
+
+    fn ready(&self) -> Result<(), StoreError> {
+        let mut connection = self.connection()?;
+        let result: String = redis::cmd("PING")
+            .query(&mut connection)
+            .map_err(|_| StoreError::Unavailable)?;
+        (result == "PONG")
+            .then_some(())
+            .ok_or(StoreError::Unavailable)
+    }
+}
+
+fn location_store() -> Result<&'static (dyn LocationStore + Send + Sync), StoreError> {
+    let store = LOCATIONS.get_or_init(|| {
+        if let Ok(url) = env::var("REDIS_URL") {
+            let ttl_seconds = env::var("LOCATION_TTL_SECONDS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(120);
+            if !(1..=86_400).contains(&ttl_seconds) {
+                return Err(StoreError::Unavailable);
+            }
+            return RedisLocationStore::new(&url, ttl_seconds)
+                .map(|store| Box::new(store) as Box<dyn LocationStore + Send + Sync>);
+        }
+        Ok(Box::new(InMemoryLocationStore {
+            items: RwLock::new(HashMap::new()),
+        }) as Box<dyn LocationStore + Send + Sync>)
+    });
+    store.as_deref().map_err(|error| *error)
 }
 
 pub fn response_for(method: &str, path: &str) -> Response {
     let request_id = next_request_id();
     let (status, content_type, body) = match (method, path) {
         ("GET", "/health") => (200, "application/json", r#"{"status":"ok"}"#.to_owned()),
-        ("GET", "/ready") => (200, "application/json", r#"{"status":"ready","scope":"process-only"}"#.to_owned()),
+        ("GET", "/ready") => match location_store().and_then(LocationStore::ready) {
+            Ok(()) => (200, "application/json", r#"{"status":"ready"}"#.to_owned()),
+            Err(_) => (503, "application/json", r#"{"status":"unavailable"}"#.to_owned()),
+        },
         ("GET", "/metrics") => (200, "text/plain; version=0.0.4; charset=utf-8", "# HELP location_service_up Whether the service is running.\n# TYPE location_service_up gauge\nlocation_service_up 1\n".to_owned()),
         ("GET", _) => (404, "application/json", r#"{"error":"not_found"}"#.to_owned()),
         _ => (405, "application/json", r#"{"error":"method_not_allowed"}"#.to_owned()),
@@ -186,7 +343,10 @@ fn handle_update(body: &[u8]) -> Response {
         Ok(payload) => payload,
         Err(_) => return json_response(500, r#"{"error":"serialization_failed"}"#.to_owned()),
     };
-    if location_store().upsert(location).is_err() {
+    if location_store()
+        .and_then(|store| store.upsert(location))
+        .is_err()
+    {
         return json_response(503, r#"{"error":"location_store_unavailable"}"#.to_owned());
     }
     json_response(
@@ -222,7 +382,7 @@ fn handle_nearby(target: &str) -> Response {
             r#"{"error":"invalid_coordinates_or_radius"}"#.to_owned(),
         );
     }
-    let items = match location_store().nearby(lat, lng, radius) {
+    let items = match location_store().and_then(|store| store.nearby(lat, lng, radius)) {
         Ok(items) => items,
         Err(_) => {
             return json_response(503, r#"{"error":"location_store_unavailable"}"#.to_owned());
@@ -281,8 +441,8 @@ mod tests {
         assert_eq!(response.body, r#"{"status":"ok"}"#);
     }
     #[test]
-    fn readiness_is_process_only() {
-        assert!(response_for("GET", "/ready").body.contains("process-only"));
+    fn readiness_is_healthy_without_redis() {
+        assert!(response_for("GET", "/ready").body.contains("ready"));
     }
     #[test]
     fn metrics_expose_service_gauge() {

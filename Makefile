@@ -13,10 +13,10 @@ typecheck:
 	cargo check --locked --all-targets
 
 test:
-	cargo test --locked
+	cargo test --locked --lib --bins
 
 test-integration:
-	cargo test --locked --test http
+	REDIS_URL="$${REDIS_URL:-redis://127.0.0.1:6379}" LOCATION_TTL_SECONDS=2 cargo test --locked --test http
 
 build:
 	cargo build --locked --release

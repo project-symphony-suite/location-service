@@ -1,6 +1,6 @@
 # Location Service
 
-Rust service for real-time location ingestion and proximity queries. Phase 3 provides validated location updates and nearby-driver queries over in-memory state using a Haversine distance calculation. Redis GEO persistence is Phase 4; WebSocket streaming is Phase 8. Data is lost on restart.
+Rust service for real-time location ingestion and proximity queries. With `REDIS_URL`, updates use Redis GEO plus expiring presence payloads; GEO members with expired presence are removed during nearby queries. Without Redis configured, isolated development can use in-memory state. WebSocket streaming remains Phase 8.
 
 ## Requirements
 
@@ -23,15 +23,15 @@ make hooks
 HTTP_ADDR=127.0.0.1:8080 cargo run --locked
 ```
 
-`HTTP_ADDR` defaults to `0.0.0.0:8080` and must resolve to a socket address. `/ready` reports process-only readiness until Redis and other dependencies are connected.
+`HTTP_ADDR` defaults to `0.0.0.0:8080` and must resolve to a socket address. Set `REDIS_URL` to use Redis. `LOCATION_TTL_SECONDS` defaults to 120 and accepts 1–86400 seconds. `/ready` pings Redis when configured and returns 503 when it is unavailable.
 
 ## Endpoints
 
 - `GET /health`: process health
-- `GET /ready`: process readiness
+- `GET /ready`: service and configured Redis readiness
 - `GET /metrics`: Prometheus text format
 - `POST /v1/location/update`: JSON `{ "driverId", "lat", "lng", "updatedAt" }`; coordinates are range checked and the server sets the update time.
-- `GET /v1/location/nearby?lat=...&lng=...&radiusKm=...`: returns in-memory locations within 0–100 km, ordered by distance.
+- `GET /v1/location/nearby?lat=...&lng=...&radiusKm=...`: returns fresh locations within 0–100 km, ordered by distance.
 
 Responses include a generated `X-Request-ID`; the service writes structured JSON request logs.
 
@@ -60,4 +60,4 @@ docker run --rm -p 8080:8080 -e HTTP_ADDR=0.0.0.0:8080 location-service:local
 
 ## Data and boundaries
 
-The service will own ephemeral driver location and presence state in Redis, with no long-term source-of-truth database initially. Matching will query it through the API; other services must not read its Redis keys directly. No maps or geocoding provider integration is implemented yet.
+The service owns ephemeral driver location and presence state in Redis, with no long-term source-of-truth database initially. Redis keys use the `ps:location:` prefix. Matching will query it through the API; other services must not read its Redis keys directly. No maps or geocoding provider integration is implemented yet.
