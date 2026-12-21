@@ -29,26 +29,41 @@ pub struct Response {
 }
 
 trait LocationStore {
-    fn upsert(&self, location: Location) -> Result<(), ()>;
-    fn nearby(&self, lat: f64, lng: f64, radius_km: f64) -> Result<Vec<(f64, Location)>, ()>;
+    fn upsert(&self, location: Location) -> Result<(), StoreError>;
+    fn nearby(
+        &self,
+        lat: f64,
+        lng: f64,
+        radius_km: f64,
+    ) -> Result<Vec<(f64, Location)>, StoreError>;
+}
+
+#[derive(Debug)]
+enum StoreError {
+    LockPoisoned,
 }
 
 struct InMemoryLocationStore {
     items: RwLock<HashMap<String, Location>>,
 }
 impl LocationStore for InMemoryLocationStore {
-    fn upsert(&self, location: Location) -> Result<(), ()> {
+    fn upsert(&self, location: Location) -> Result<(), StoreError> {
         self.items
             .write()
-            .map_err(|_| ())?
+            .map_err(|_| StoreError::LockPoisoned)?
             .insert(location.driver_id.clone(), location);
         Ok(())
     }
-    fn nearby(&self, lat: f64, lng: f64, radius_km: f64) -> Result<Vec<(f64, Location)>, ()> {
+    fn nearby(
+        &self,
+        lat: f64,
+        lng: f64,
+        radius_km: f64,
+    ) -> Result<Vec<(f64, Location)>, StoreError> {
         let mut items = self
             .items
             .read()
-            .map_err(|_| ())?
+            .map_err(|_| StoreError::LockPoisoned)?
             .values()
             .filter_map(|item| {
                 let distance = distance_km(lat, lng, item.lat, item.lng);
@@ -209,7 +224,7 @@ fn handle_nearby(target: &str) -> Response {
     }
     let items = match location_store().nearby(lat, lng, radius) {
         Ok(items) => items,
-        Err(()) => {
+        Err(_) => {
             return json_response(503, r#"{"error":"location_store_unavailable"}"#.to_owned());
         }
     };
