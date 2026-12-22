@@ -61,3 +61,15 @@ docker run --rm -p 8080:8080 -e HTTP_ADDR=0.0.0.0:8080 location-service:local
 ## Data and boundaries
 
 The service owns ephemeral driver location and presence state in Redis, with no long-term source-of-truth database initially. Redis keys use the `ps:location:` prefix. Matching will query it through the API; other services must not read its Redis keys directly. No maps or geocoding provider integration is implemented yet.
+
+## Pull request quality
+
+The **Required quality** job runs on pull requests and merge queue updates. It starts a disposable Redis instance. Reproduce the checks with that dependency running:
+
+```sh
+make check
+gitleaks git --redact --no-banner .
+make scan-image
+```
+
+Use a full Git checkout for history scanning. Docker pulls Trivy 0.69.3 automatically. The image scan rejects high and critical vulnerabilities, including those without a fix. A failed tool installation, unavailable database, or failed scan blocks the job.

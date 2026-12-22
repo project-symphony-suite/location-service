@@ -29,3 +29,10 @@ check: fmt-check lint typecheck test test-integration build scan
 
 hooks:
 	git config core.hooksPath .githooks
+
+.PHONY: scan-image
+scan-image:
+	docker build --tag location-service:quality .
+	@set -eu; archive=$$(mktemp); trap 'rm -f "$$archive"' EXIT; \
+	  docker save location-service:quality > "$$archive"; \
+	  docker run --rm -v "$$archive:/image.tar:ro" aquasec/trivy:0.69.3 image --input /image.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
