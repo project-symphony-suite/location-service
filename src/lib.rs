@@ -101,9 +101,18 @@ impl RedisLocationStore {
     }
 
     fn connection(&self) -> Result<redis::Connection, StoreError> {
-        self.client
-            .get_connection()
-            .map_err(|_| StoreError::Unavailable)
+        let timeout = std::time::Duration::from_secs(2);
+        let connection = self
+            .client
+            .get_connection_with_timeout(timeout)
+            .map_err(|_| StoreError::Unavailable)?;
+        connection
+            .set_read_timeout(Some(timeout))
+            .map_err(|_| StoreError::Unavailable)?;
+        connection
+            .set_write_timeout(Some(timeout))
+            .map_err(|_| StoreError::Unavailable)?;
+        Ok(connection)
     }
 
     fn presence_key(driver_id: &str) -> String {
@@ -218,10 +227,11 @@ impl LocationStore for RedisLocationStore {
 fn location_store() -> Result<&'static (dyn LocationStore + Send + Sync), StoreError> {
     let store = LOCATIONS.get_or_init(|| {
         if let Ok(url) = env::var("REDIS_URL") {
-            let ttl_seconds = env::var("LOCATION_TTL_SECONDS")
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .unwrap_or(120);
+            let ttl_seconds = match env::var("LOCATION_TTL_SECONDS") {
+                Ok(value) => value.parse::<u64>().map_err(|_| StoreError::Unavailable)?,
+                Err(env::VarError::NotPresent) => 120,
+                Err(_) => return Err(StoreError::Unavailable),
+            };
             if !(1..=86_400).contains(&ttl_seconds) {
                 return Err(StoreError::Unavailable);
             }
@@ -257,28 +267,43 @@ pub fn response_for(method: &str, path: &str) -> Response {
 
 pub fn handle_connection(mut stream: TcpStream) -> io::Result<()> {
     stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
+    let mut headers = reader.by_ref().take(16 * 1024);
     let mut request_line = String::new();
-    if reader.read_line(&mut request_line)? == 0 {
+    if headers.read_line(&mut request_line)? == 0 {
         return Ok(());
     }
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default();
     let target = parts.next().unwrap_or("/");
     let path = target.split('?').next().unwrap_or("/");
-    let mut content_length = 0usize;
+    let mut length = None;
     let mut header_line = String::new();
-    while reader.read_line(&mut header_line)? > 0 {
+    loop {
+        if headers.read_line(&mut header_line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incomplete or oversized headers",
+            ));
+        }
         if header_line == "\r\n" || header_line == "\n" {
             break;
         }
         if let Some((name, value)) = header_line.split_once(':')
             && name.eq_ignore_ascii_case("content-length")
         {
-            content_length = value.trim().parse().unwrap_or(usize::MAX);
+            if length.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "duplicate Content-Length",
+                ));
+            }
+            length = Some(value.trim().parse::<usize>().unwrap_or(usize::MAX));
         }
         header_line.clear();
     }
+    let content_length = length.unwrap_or(0);
     let response = if method == "POST" && path == "/v1/location/update" {
         if content_length == 0 || content_length > MAX_BODY {
             json_response(413, r#"{"error":"invalid_body_size"}"#.to_owned())
@@ -421,7 +446,7 @@ fn distance_km(lat1: f64, lng1: f64, lat2: f64, lng2: f64) -> f64 {
     let dlng = (lng2 - lng1) * rad;
     let a = (dlat / 2.0).sin().powi(2)
         + lat1.to_radians().cos() * lat2.to_radians().cos() * (dlng / 2.0).sin().powi(2);
-    6371.0 * 2.0 * a.sqrt().asin()
+    6371.0 * 2.0 * a.clamp(0.0, 1.0).sqrt().asin()
 }
 fn next_request_id() -> String {
     let timestamp = SystemTime::now()
@@ -459,5 +484,31 @@ mod tests {
     #[test]
     fn unsupported_method_is_rejected() {
         assert_eq!(response_for("POST", "/health").status, 405);
+    }
+
+    #[test]
+    fn malformed_coordinates_are_rejected() {
+        for target in [
+            "/",
+            "/?lat=NaN&lng=0",
+            "/?lat=0&lng=0&radiusKm=inf",
+            "/?lat=91&lng=0",
+        ] {
+            assert_eq!(super::handle_nearby(target).status, 400);
+        }
+        for body in ["{", r#"{"driverId":"","lat":0,"lng":0,"updatedAt":0}"#] {
+            assert_eq!(super::handle_update(body.as_bytes()).status, 400);
+        }
+        assert!(super::distance_km(45., 0., -45., 180.).is_finite());
+    }
+    #[test]
+    fn location_round_trip() {
+        let body = br#"{"driverId":"local","lat":12,"lng":2,"updatedAt":0}"#;
+        assert_eq!(super::handle_update(body).status, 200);
+        assert!(
+            super::handle_nearby("/?lat=12&lng=2")
+                .body
+                .contains("local")
+        );
     }
 }

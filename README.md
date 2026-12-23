@@ -75,3 +75,7 @@ make scan-image
 Use a full Git checkout for history scanning. Docker pulls Trivy 0.69.3 automatically. Trivy caches its vulnerability database in the local Docker volume `symphony-trivy-db` and has a 15-minute timeout. The image scan rejects high and critical vulnerabilities, including those without a fix. A failed tool installation, unavailable database, or failed scan blocks the job.
 
 The runtime image uses a statically linked musl binary. The Alpine builder provides compilation tools, while the distroless static image runs the binary as a non-root user without a dynamic glibc or OpenSSL dependency.
+
+## Runtime safety checks
+
+Install `rustup component add llvm-tools-preview` and `cargo install cargo-llvm-cov --version 0.9.4 --locked`. Run `make check` with Redis available. Production Clippy rejects panic, unwrap, expect, indexing, todo and unimplemented. Unsafe code is forbidden and release arithmetic checks overflow. Unit and Redis tests must jointly cover 80% of lines. LLVM branch instrumentation is unstable on this Rust toolchain.

@@ -8,6 +8,7 @@ fmt-check:
 
 lint:
 	cargo clippy --locked --all-targets -- -D warnings
+	cargo clippy --locked --lib --bins -- -D warnings -D clippy::panic -D clippy::unwrap_used -D clippy::expect_used -D clippy::indexing_slicing -D clippy::todo -D clippy::unimplemented
 
 typecheck:
 	cargo check --locked --all-targets
@@ -25,7 +26,14 @@ scan:
 	cargo audit
 	gitleaks dir . --no-banner
 
-check: fmt-check lint typecheck test test-integration build scan
+check: fmt-check lint typecheck test test-integration coverage build scan
+
+.PHONY: coverage
+coverage:
+	cargo llvm-cov clean --workspace
+	cargo llvm-cov --locked --lib --bins --no-report
+	REDIS_URL="$${REDIS_URL:-redis://127.0.0.1:6379}" LOCATION_TTL_SECONDS=2 cargo llvm-cov --locked --test http --no-report
+	cargo llvm-cov report --fail-under-lines 80
 
 hooks:
 	git config core.hooksPath .githooks
