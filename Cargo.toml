@@ -11,3 +11,7 @@ serde_json = "1.0.157"
 
 [profile.release]
 strip = "none"
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"

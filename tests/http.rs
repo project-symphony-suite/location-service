@@ -117,3 +117,28 @@ fn expired_driver_presence_is_removed_from_geo_results() {
     assert!(nearby_response.starts_with("HTTP/1.1 200 OK"));
     assert!(!nearby_response.contains(&driver_id));
 }
+
+#[test]
+fn reject_duplicate_and_truncated_headers() -> std::io::Result<()> {
+    for request in [
+        "GET /health HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\n".to_owned(),
+        "GET /health HTTP/1.1\r\n".to_owned(),
+        format!(
+            "GET /health HTTP/1.1\r\nHost: {}\r\n\r\n",
+            "a".repeat(16384)
+        ),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (stream, _) = listener.accept()?;
+        client.write_all(request.as_bytes())?;
+        client.shutdown(std::net::Shutdown::Write)?;
+        assert_eq!(
+            handle_connection(stream)
+                .expect_err("invalid headers")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    Ok(())
+}

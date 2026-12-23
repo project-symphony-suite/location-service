@@ -32,7 +32,8 @@ jobs:
       - name: Install pinned quality tools
         run: |
           go install github.com/zricethezav/gitleaks/v8@v8.30.1
-          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy,llvm-tools-preview
+          cargo install cargo-llvm-cov --version 0.9.4 --locked
           cargo install cargo-audit --version 0.23.0 --locked
       - name: Run service gates and integration tests
         run: make check
