@@ -384,15 +384,26 @@ fn handle_nearby(target: &str) -> Response {
     let query = target.split_once('?').map_or("", |(_, query)| query);
     let mut lat = None;
     let mut lng = None;
-    let mut radius = 5.0;
-    for (key, value) in query.split('&').filter_map(|part| part.split_once('=')) {
-        match key {
-            "lat" => lat = value.parse::<f64>().ok(),
-            "lng" => lng = value.parse::<f64>().ok(),
-            "radiusKm" => radius = value.parse::<f64>().unwrap_or(0.0),
-            _ => {}
+    let mut radius = None;
+    for part in query.split('&') {
+        let (key, value) = part.split_once('=').unwrap_or((part, ""));
+        let field = match key {
+            "lat" => &mut lat,
+            "lng" => &mut lng,
+            "radiusKm" => &mut radius,
+            _ => continue,
+        };
+        let Ok(number) = value.parse::<f64>() else {
+            return json_response(
+                400,
+                r#"{"error":"invalid_coordinates_or_radius"}"#.to_owned(),
+            );
+        };
+        if field.replace(number).is_some() {
+            return json_response(400, r#"{"error":"duplicate_parameter"}"#.to_owned());
         }
     }
+    let radius = radius.unwrap_or(5.0);
     let (Some(lat), Some(lng)) = (lat, lng) else {
         return json_response(400, r#"{"error":"lat_and_lng_required"}"#.to_owned());
     };
@@ -493,6 +504,12 @@ mod tests {
             "/?lat=NaN&lng=0",
             "/?lat=0&lng=0&radiusKm=inf",
             "/?lat=91&lng=0",
+            "/?lat=0&lng=0&radiusKm=abc",
+            "/?lat=0&lng=0&radiusKm",
+            "/?lat=0&lng=0&radiusKm=",
+            "/?lat=0&lng=0&radiusKm=2&radiusKm=3",
+            "/?lat=0&lng=0&lng=1",
+            "/?lat=0&lng=0&lat=1",
         ] {
             assert_eq!(super::handle_nearby(target).status, 400);
         }
@@ -503,6 +520,10 @@ mod tests {
     }
     #[test]
     fn location_round_trip() {
+        assert_eq!(
+            super::handle_nearby("/?lat=12&lng=2&radiusKm=0").status,
+            200
+        );
         let body = br#"{"driverId":"local","lat":12,"lng":2,"updatedAt":0}"#;
         assert_eq!(super::handle_update(body).status, 200);
         assert!(
